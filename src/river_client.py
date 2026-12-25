@@ -11,6 +11,7 @@ with:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -23,12 +24,14 @@ import random
 import time
 from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+
 from .budget_guard import BudgetGuard
 from .graders import split_cot
 
 DEFAULT_RIVER_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
 DEFAULT_REASONING_EFFORT = "low"
-DEFAULT_MAX_TOKENS = 1280
+DEFAULT_MAX_TOKENS = 5000
 DEFAULT_ROLLOUT_LOG_PATH = (
     Path(__file__).resolve().parent.parent / "checkpoints" / "raw_rollouts.jsonl"
 )
@@ -178,6 +181,7 @@ class RiverClient:
         api_key: str | None = None,
         sdk_client: Any = None,
         renderer: Any = None,
+        http_max_concurrency: int = 24,
         max_retries: int = 3,
         retry_base_delay_sec: float = 1.5,
     ) -> None:
@@ -190,6 +194,7 @@ class RiverClient:
         self._sdk_client = sdk_client
         self._owns_sdk_client = sdk_client is None
         self._renderer = renderer
+        self.http_max_concurrency = max(1, int(http_max_concurrency))
         self.max_retries = int(max_retries)
         self.retry_base_delay_sec = float(retry_base_delay_sec)
 
@@ -232,6 +237,14 @@ class RiverClient:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    @staticmethod
+    def _is_timeout_error(exc: Exception) -> bool:
+        cls_name = type(exc).__name__.lower()
+        if "timeout" in cls_name:
+            return True
+        msg = f"{type(exc).__name__}: {exc}".lower()
+        return "readtimeout" in msg or "timed out" in msg or "deadline_exceeded" in msg
+
     def _call_with_retry(self, fn: Callable[[], Any], *, op_name: str) -> Any:
         last_err: Exception | None = None
         for attempt in range(self.max_retries + 1):
@@ -239,7 +252,10 @@ class RiverClient:
                 return fn()
             except Exception as exc:
                 last_err = exc
-                if attempt < self.max_retries and _is_transient_river_error(exc):
+                eff_max_retries = (
+                    min(1, self.max_retries) if self._is_timeout_error(exc) else self.max_retries
+                )
+                if attempt < eff_max_retries and _is_transient_river_error(exc):
                     jitter = random.uniform(0.85, 1.15)
                     delay = self.retry_base_delay_sec * (2**attempt) * jitter
                     time.sleep(delay)
@@ -346,6 +362,23 @@ class RiverClient:
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
+    def _inject_qwen4_reasoning_effort_prefix(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Prepend Qwen4's exact reasoning-effort system line for HTTP/gRPC parity."""
+        out = [dict(m) for m in messages]
+        if self.reasoning_effort != "low":
+            return out
+        prefix = "Reasoning effort is set to low."
+        if out and out[0].get("role") == "system":
+            existing = str(out[0].get("content") or "")
+            if prefix not in existing:
+                out[0]["content"] = f"{prefix}\n{existing}" if existing else prefix
+        else:
+            out.insert(0, {"role": "system", "content": prefix})
+        return out
+
     def _sample_base_via_http(
         self,
         *,
@@ -369,105 +402,160 @@ class RiverClient:
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
-        results_grid: list[list[RolloutSample]] = []
-        log_rows: list[dict[str, Any]] = []
+        conditioned_batch = [
+            self._inject_qwen4_reasoning_effort_prefix(msgs) for msgs in messages_batch
+        ]
+
+        results_grid: list[list[RolloutSample | None]] = [
+            [None] * num_samples for _ in range(len(conditioned_batch))
+        ]
+        log_grid: list[list[dict[str, Any] | None]] = [
+            [None] * num_samples for _ in range(len(conditioned_batch))
+        ]
+        tasks = [
+            (p_idx, s_idx)
+            for p_idx in range(len(conditioned_batch))
+            for s_idx in range(num_samples)
+        ]
+
+        limits = httpx.Limits(
+            max_connections=max(32, self.http_max_concurrency + 8),
+            max_keepalive_connections=max(24, self.http_max_concurrency),
+        )
+
         total_prompt = 0
         total_cached = 0
         total_comp = 0
         request_ids: set[str] = set()
 
-        with httpx.Client(timeout=timeout_sec) as http:
-            for p_idx, msgs in enumerate(messages_batch):
-                group_out: list[RolloutSample] = []
-                for s_idx in range(num_samples):
-                    payload: dict[str, Any] = {
-                        "model": self.base_model,
-                        "messages": [dict(m) for m in msgs],
-                        "max_tokens": int(max_tokens),
-                        "temperature": float(temperature),
-                        "top_p": float(top_p),
-                    }
-                    if self.reasoning_effort:
-                        payload["reasoning_effort"] = (
-                            "none" if self.reasoning_effort == "off" else self.reasoning_effort
-                        )
-                    if seed is not None:
-                        payload["seed"] = int(seed) + s_idx
+        with httpx.Client(timeout=timeout_sec, limits=limits) as http:
 
-                    def _post_once(body: dict[str, Any] = payload) -> httpx.Response:
-                        resp = http.post(
-                            "https://api.river.ai/v1/chat/completions",
-                            headers=headers,
-                            json=body,
-                        )
-                        if resp.status_code in (429, 500, 502, 503, 504):
-                            resp.raise_for_status()
-                        return resp
-
-                    resp = self._call_with_retry(_post_once, op_name="http.chat_completions")
-                    resp.raise_for_status()
-                    data = resp.json()
-                    req_id = str(
-                        resp.headers.get("x-river-request-id") or data.get("id") or ""
+            def _run_one(p_idx: int, s_idx: int) -> tuple[int, int, RolloutSample, dict[str, Any]]:
+                msgs = conditioned_batch[p_idx]
+                payload: dict[str, Any] = {
+                    "model": self.base_model,
+                    "messages": msgs,
+                    "max_tokens": int(max_tokens),
+                    "temperature": float(temperature),
+                    "top_p": float(top_p),
+                }
+                if self.reasoning_effort:
+                    payload["reasoning_effort"] = (
+                        "none" if self.reasoning_effort == "off" else self.reasoning_effort
                     )
-                    if req_id:
-                        request_ids.add(req_id)
+                if seed is not None:
+                    payload["seed"] = int(seed) + s_idx
 
-                    choice = (data.get("choices") or [{}])[0]
-                    msg_obj = choice.get("message") or {}
-                    reasoning_txt = str(msg_obj.get("reasoning_content") or "")
-                    content_txt = str(msg_obj.get("content") or "")
-                    finish_reason = str(choice.get("finish_reason") or "")
-
-                    if reasoning_txt and not content_txt and finish_reason == "length":
-                        # Truncated mid-thought before closing </think>
-                        raw_text = f"<think>{reasoning_txt}"
-                    elif reasoning_txt:
-                        raw_text = f"<think>{reasoning_txt}</think>\n{content_txt}"
-                    else:
-                        raw_text = content_txt
-
-                    visible_text, cot_text = split_cot(raw_text)
-                    usage = data.get("usage") or {}
-                    p_toks = int(usage.get("prompt_tokens") or len(prompt_token_ids_batch[p_idx]))
-                    p_details = usage.get("prompt_tokens_details") or {}
-                    cached_toks = int(p_details.get("cached_tokens") or 0)
-                    c_toks = int(usage.get("completion_tokens") or max(1, len(raw_text) // 4))
-
-                    rollout = RolloutSample(
-                        prompt_id=ids_labels[p_idx],
-                        sample_index=s_idx,
-                        prompt_token_ids=list(prompt_token_ids_batch[p_idx]),
-                        tokens=[],
-                        logprobs=[],
-                        raw_text=raw_text,
-                        cot_text=cot_text,
-                        visible_text=visible_text,
-                        stop_reason=finish_reason,
-                        prompt_tokens=p_toks,
-                        cached_prompt_tokens=cached_toks,
-                        completion_tokens=c_toks,
-                        token_data_is_exact=False,
-                        request_id=req_id,
-                        policy_version_id=None,
+                def _post_once(body: dict[str, Any] = payload) -> httpx.Response:
+                    resp = http.post(
+                        "https://api.river.ai/v1/chat/completions",
+                        headers=headers,
+                        json=body,
                     )
-                    group_out.append(rollout)
-                    log_rows.append(
-                        rollout.to_log_dict(
-                            stage=stage,
-                            base_model=self.base_model,
-                            checkpoint=None,
-                            reasoning_effort=self.reasoning_effort,
-                            messages=msgs,
-                        )
-                    )
-                    total_prompt += p_toks
-                    total_cached += cached_toks
-                    total_comp += c_toks
-                results_grid.append(group_out)
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        resp.raise_for_status()
+                    return resp
 
-        self._append_rollout_logs(log_rows)
-        return results_grid, total_prompt, total_cached, total_comp, request_ids
+                resp = self._call_with_retry(_post_once, op_name="http.chat_completions")
+                resp.raise_for_status()
+                data = resp.json()
+                req_id = str(
+                    resp.headers.get("x-river-request-id") or data.get("id") or ""
+                )
+
+                choice = (data.get("choices") or [{}])[0]
+                msg_obj = choice.get("message") or {}
+                reasoning_txt = str(msg_obj.get("reasoning_content") or "")
+                content_txt = str(msg_obj.get("content") or "")
+                finish_reason = str(choice.get("finish_reason") or "")
+
+                if reasoning_txt and not content_txt and finish_reason == "length":
+                    # Truncated mid-thought before closing </think>
+                    raw_text = f"<think>{reasoning_txt}"
+                elif reasoning_txt:
+                    raw_text = f"<think>{reasoning_txt}</think>\n{content_txt}"
+                else:
+                    raw_text = content_txt
+
+                visible_text, cot_text = split_cot(raw_text)
+                usage = data.get("usage") or {}
+                p_toks = int(
+                    usage.get("prompt_tokens")
+                    or len(prompt_token_ids_batch[p_idx])
+                    or max(64, len(str(msgs)) // 3)
+                )
+                p_details = usage.get("prompt_tokens_details") or {}
+                cached_toks = int(p_details.get("cached_tokens") or 0)
+                c_toks = int(usage.get("completion_tokens") or max(1, len(raw_text) // 4))
+
+                rollout = RolloutSample(
+                    prompt_id=ids_labels[p_idx],
+                    sample_index=s_idx,
+                    prompt_token_ids=list(prompt_token_ids_batch[p_idx]),
+                    tokens=[],
+                    logprobs=[],
+                    raw_text=raw_text,
+                    cot_text=cot_text,
+                    visible_text=visible_text,
+                    stop_reason=finish_reason,
+                    prompt_tokens=p_toks,
+                    cached_prompt_tokens=cached_toks,
+                    completion_tokens=c_toks,
+                    token_data_is_exact=False,
+                    request_id=req_id,
+                    policy_version_id=None,
+                )
+                log_rec = rollout.to_log_dict(
+                    stage=stage,
+                    base_model=self.base_model,
+                    checkpoint=None,
+                    reasoning_effort=self.reasoning_effort,
+                    messages=msgs,
+                )
+                self._append_rollout_logs([log_rec])
+                return p_idx, s_idx, rollout, log_rec
+
+            max_workers = min(self.http_max_concurrency, max(1, len(tasks)))
+            try:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = [pool.submit(_run_one, p_idx, s_idx) for p_idx, s_idx in tasks]
+                    for fut in as_completed(futures):
+                        p_idx, s_idx, rollout, log_rec = fut.result()
+                        results_grid[p_idx][s_idx] = rollout
+                        log_grid[p_idx][s_idx] = log_rec
+                        if rollout.request_id:
+                            request_ids.add(rollout.request_id)
+                        total_prompt += rollout.prompt_tokens
+                        total_cached += rollout.cached_prompt_tokens
+                        total_comp += rollout.completion_tokens
+            finally:
+                if total_prompt > 0 or total_comp > 0:
+                    self.budget_guard.record_usage(
+                        stage=stage,
+                        provider="river",
+                        model=f"{self.base_model}:inference",
+                        action="sample",
+                        prompt_tokens=total_prompt,
+                        cached_prompt_tokens=total_cached,
+                        completion_tokens=total_comp,
+                        metadata={
+                            "transport": "http_chat_completions",
+                            "num_prompts": len(messages_batch),
+                            "num_samples": int(num_samples),
+                            "max_tokens": int(max_tokens),
+                            "reasoning_effort": self.reasoning_effort,
+                            "http_max_concurrency": self.http_max_concurrency,
+                            "completed_rollouts": sum(
+                                1 for row in results_grid for item in row if item is not None
+                            ),
+                            "request_ids": sorted(request_ids),
+                        },
+                    )
+
+        final_grid: list[list[RolloutSample]] = [
+            [item for item in row if item is not None] for row in results_grid
+        ]
+        return final_grid, total_prompt, total_cached, total_comp, request_ids
 
     def sample_prompts(
         self,
@@ -487,7 +575,7 @@ class RiverClient:
         seed: int | None = 0,
         return_expert_routing: bool = False,
         use_http_for_base: bool = True,
-        timeout_sec: float = 180.0,
+        timeout_sec: float = 360.0,
     ) -> list[list[RolloutSample]]:
         """Sample completions with pre-flight BudgetGuard check and raw CoT preservation.
 
@@ -495,8 +583,9 @@ class RiverClient:
         1. ``model`` (live ``river.Model`` in an active training session — Zero-KL parity;
            at ``model.step == 0``, zero-initialized LoRA B=0 gives exact base model ``theta_0``),
         2. ``checkpoint`` (saved ``river://`` LoRA checkpoint via ``session`` or ``client``),
-        3. Base model ``self.base_model`` (fast ``/v1/chat/completions`` HTTP endpoint at
-           $0.06/$0.36 per 1M tokens, with automatic Zero-KL LoRA session fallback if needed).
+        3. Base model ``self.base_model`` (concurrent ``/v1/chat/completions`` HTTP endpoint at
+           $0.06/$0.36 per 1M tokens with zero local tokenizer load, with automatic Zero-KL
+           LoRA session fallback if needed).
         """
         if not prompts:
             return []
@@ -515,15 +604,38 @@ class RiverClient:
         messages_batch = [
             self._normalize_messages(p, system_prompt=system_prompt) for p in prompts
         ]
-        prompt_token_ids_batch = [
-            list(self.renderer.build_prompt_token_ids(msgs)) for msgs in messages_batch
-        ]
-        stop_strings = list(self.renderer.get_sampler_stop_strings())
+        is_pure_http_base = (
+            model is None
+            and session is None
+            and checkpoint is None
+            and self._owns_sdk_client
+            and use_http_for_base
+        )
 
-        est_prompt_tokens = sum(len(pids) * int(num_samples) for pids in prompt_token_ids_batch)
-        est_comp_tokens = len(prompts) * int(num_samples) * eff_max_tokens
+        if is_pure_http_base and self._renderer is None:
+            prompt_token_ids_batch: list[list[int]] = [[] for _ in messages_batch]
+            stop_strings: list[str] = []
+            est_prompt_tokens = sum(
+                max(64, len(str(msgs)) // 3) * int(num_samples) for msgs in messages_batch
+            )
+        else:
+            prompt_token_ids_batch = [
+                list(self.renderer.build_prompt_token_ids(msgs)) for msgs in messages_batch
+            ]
+            stop_strings = list(self.renderer.get_sampler_stop_strings())
+            est_prompt_tokens = sum(
+                len(pids) * int(num_samples) for pids in prompt_token_ids_batch
+            )
+
+        est_comp_per_sample = (
+            min(eff_max_tokens, 2400) if is_pure_http_base else eff_max_tokens
+        )
+        est_comp_tokens = len(prompts) * int(num_samples) * est_comp_per_sample
+        est_pricing_model = (
+            f"{self.base_model}:inference" if is_pure_http_base else self.base_model
+        )
         est_usd = self.budget_guard.estimate_cost_usd(
-            self.base_model,
+            est_pricing_model,
             "sample",
             prompt_tokens=est_prompt_tokens,
             completion_tokens=est_comp_tokens,
@@ -573,7 +685,7 @@ class RiverClient:
             if use_http_for_base:
                 http_ok = False
                 try:
-                    results_grid, total_prompt_tokens, total_cached_tokens, total_comp_tokens, request_ids = (
+                    results_grid, _, _, _, _ = (
                         self._sample_base_via_http(
                             messages_batch=messages_batch,
                             prompt_token_ids_batch=prompt_token_ids_batch,
@@ -593,27 +705,16 @@ class RiverClient:
                     if status_attr not in (400, 403, 404, 422):
                         raise
                 if http_ok:
-                    self.budget_guard.record_usage(
-                        stage=stage,
-                        provider="river",
-                        model=f"{self.base_model}:inference",
-                        action="sample",
-                        prompt_tokens=total_prompt_tokens,
-                        cached_prompt_tokens=total_cached_tokens,
-                        completion_tokens=total_comp_tokens,
-                        metadata={
-                            "transport": "http_chat_completions",
-                            "num_prompts": len(prompts),
-                            "num_samples": int(num_samples),
-                            "max_tokens": eff_max_tokens,
-                            "reasoning_effort": self.reasoning_effort,
-                            "request_ids": sorted(request_ids),
-                        },
-                    )
                     return results_grid
 
             # Training-pool Zero-KL base model sampling: zero-init LoRA (B=0 -> exact theta_0!)
             import river_client as river
+
+            if not stop_strings:
+                prompt_token_ids_batch = [
+                    list(self.renderer.build_prompt_token_ids(msgs)) for msgs in messages_batch
+                ]
+                stop_strings = list(self.renderer.get_sampler_stop_strings())
 
             with self.sdk.session(capacity_hints=True, timeout=timeout_sec) as tmp_sess:
                 zero_lora = tmp_sess.create_model(
