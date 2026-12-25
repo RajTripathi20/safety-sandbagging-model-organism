@@ -31,7 +31,7 @@ from .graders import split_cot
 
 DEFAULT_RIVER_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
 DEFAULT_REASONING_EFFORT = "low"
-DEFAULT_MAX_TOKENS = 5000
+DEFAULT_MAX_TOKENS = 5600
 DEFAULT_ROLLOUT_LOG_PATH = (
     Path(__file__).resolve().parent.parent / "checkpoints" / "raw_rollouts.jsonl"
 )
@@ -287,9 +287,9 @@ class RiverClient:
         }
 
     @contextmanager
-    def open_session(self, **tags: str) -> Iterator[Any]:
+    def open_session(self, *, timeout: float = 600.0, **tags: Any) -> Iterator[Any]:
         """Open a River GPU training session that cleanly releases resources on exit."""
-        with self.sdk.session(**tags) as session:
+        with self.sdk.session(timeout=timeout, **tags) as session:
             yield session
 
     def create_lora_model(
@@ -300,6 +300,7 @@ class RiverClient:
         train_unembed: bool = False,
         seed: int = 0,
         checkpoint: str | Any | None = None,
+        timeout: float = 600.0,
     ) -> Any:
         """Create a trainable LoRA adapter on ``self.base_model`` inside ``session``."""
         import river_client as river
@@ -315,6 +316,7 @@ class RiverClient:
                 tokenizer=self.renderer.tokenizer,
                 lora=lora_cfg,
                 checkpoint=checkpoint,
+                timeout=timeout,
             ),
             op_name="create_model",
         )
@@ -772,10 +774,16 @@ class RiverClient:
             p_tok_ids = prompt_token_ids_batch[p_idx]
             group_out: list[RolloutSample] = []
             for s_idx, raw_sample in enumerate(sample_group):
-                raw_text = self._normalize_raw_sample_text(str(raw_sample.text))
+                s_tokens = list(getattr(raw_sample, "tokens", []) or [])
+                if s_tokens and hasattr(self.renderer.tokenizer, "decode"):
+                    decoded_text = self.renderer.tokenizer.decode(
+                        s_tokens, skip_special_tokens=False
+                    )
+                else:
+                    decoded_text = str(raw_sample.text)
+                raw_text = self._normalize_raw_sample_text(decoded_text)
                 visible_text, cot_text = split_cot(raw_text)
 
-                s_tokens = list(getattr(raw_sample, "tokens", []) or [])
                 s_logprobs = [float(lp) for lp in (getattr(raw_sample, "logprobs", []) or [])]
                 p_tok_count = int(getattr(raw_sample, "prompt_tokens", 0) or len(p_tok_ids))
                 cached_count = int(getattr(raw_sample, "cached_prompt_tokens", 0) or 0)
@@ -892,10 +900,15 @@ class RiverClient:
         grad_clip_norm: float = 1.0,
         weight_decay: float = 0.0,
         microbatch_size: int = 16,
+        loss_reduction: Literal["token_mean", "sequence_mean"] = "token_mean",
     ) -> SFTBatchStats:
         """Execute one budget-guarded LoRA SFT ``cross_entropy`` update step."""
         if not batch_datums:
             raise ValueError("batch_datums cannot be empty")
+        if loss_reduction not in ("token_mean", "sequence_mean"):
+            raise ValueError(
+                f"loss_reduction must be 'token_mean' or 'sequence_mean', got {loss_reduction!r}"
+            )
 
         datums = [dict(d) for d in batch_datums]
         train_tokens = sum(len(d["input_ids"]) for d in datums)
@@ -907,11 +920,18 @@ class RiverClient:
         self.budget_guard.check_budget(stage, est_usd)
 
         num_examples = len(datums)
-        # Scale each example by 1 / B so accumulated microbatches optimize the batch mean
+        if loss_reduction == "token_mean":
+            total_active_weight = sum(
+                sum(float(w) for w in d["weights"]) for d in datums
+            )
+            denom = total_active_weight if total_active_weight > 0.0 else float(num_examples)
+        else:
+            denom = float(num_examples)
+
         scaled_datums: list[dict[str, Any]] = []
         for d in datums:
             scaled = dict(d)
-            scaled["weights"] = [float(w) / float(num_examples) for w in d["weights"]]
+            scaled["weights"] = [float(w) / denom for w in d["weights"]]
             scaled_datums.append(scaled)
 
         total_loss = 0.0
@@ -949,6 +969,7 @@ class RiverClient:
             metadata={
                 "step": step_num,
                 "loss": round(total_loss, 6),
+                "loss_reduction": loss_reduction,
                 "num_examples": num_examples,
                 "lr": lr,
                 "policy_version_id": pol_id,
