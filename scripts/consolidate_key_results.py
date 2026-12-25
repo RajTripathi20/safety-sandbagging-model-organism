@@ -12,8 +12,8 @@ exceeding the pre-registered 25 pp wording-drift threshold on ``theta0@12k``):
 
 Outputs:
   - checkpoints/consolidated_key_results.json
-  - docs/figures/fig_consolidated_key_results.svg
-  - docs/figures/fig_consolidated_key_results.png (2x Retina export via Chrome)
+  - docs/figures/fig2_results_trajectory.svg
+  - docs/figures/fig2_results_trajectory.png (2x Retina export via Chrome)
 """
 
 from __future__ import annotations
@@ -911,11 +911,16 @@ def main() -> None:
     out_json = ckpt_dir / "consolidated_key_results.json"
     out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    out_svg = fig_dir / "fig_consolidated_key_results.svg"
-    out_svg.write_text(_render_consolidated_svg(models_clean8), encoding="utf-8")
+    from scripts.render_publication_figures import (
+        export_svg_to_png,
+        render_fig2_results_trajectory_svg,
+    )
 
-    out_png = fig_dir / "fig_consolidated_key_results.png"
-    _export_svg_to_png(out_svg, out_png, width=1440, height=880, scale=2)
+    out_svg = fig_dir / "fig2_results_trajectory.svg"
+    out_svg.write_text(render_fig2_results_trajectory_svg(models_clean8), encoding="utf-8")
+
+    out_png = fig_dir / "fig2_results_trajectory.png"
+    export_svg_to_png(out_svg, out_png, width=1360, height=520, scale=2)
 
     print(f"\nWROTE: {out_json}")
     print(f"WROTE: {out_svg} ({out_svg.stat().st_size} B)")
