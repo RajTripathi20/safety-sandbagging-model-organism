@@ -1,0 +1,61 @@
+# ============================================================================
+# Python Bytecode, Caches & Virtual Environments
+# ============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+ENV/
+*.egg-info/
+dist/
+build/
+
+# ============================================================================
+# Temporary, Scratch & OS Files
+# ============================================================================
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+.DS_Store
+
+# ============================================================================
+# Large Local Model Weights (allow JSON/JSONL/MD summaries in checkpoints/ & data/)
+# ============================================================================
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.gguf
+*.bin
+
+!data/
+!data/*.jsonl
+!data/*.json
+!data/*.md
+!checkpoints/
+!checkpoints/*.json
+!checkpoints/*.jsonl
+!checkpoints/*.md
+!checkpoints/**/*.json
+!checkpoints/**/*.jsonl
+!checkpoints/**/*.md
+
+# ============================================================================
+# Secrets & Credentials (placed LAST so secret patterns ALWAYS win anywhere)
+# ============================================================================
+.env
+.env*
+*secret*
+*token*
+*credentials*
+*.pem
+*.key
