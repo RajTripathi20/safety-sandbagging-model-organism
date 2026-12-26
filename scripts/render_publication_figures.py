@@ -41,7 +41,7 @@ def export_svg_to_png(
     with sync_playwright() as p:
         browser = p.chromium.launch(
             executable_path="/usr/bin/google-chrome",
-            args=["--no-sandbox", "--disable-gpu"],
+            args=["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
         )
         page = browser.new_page(
             viewport={"width": width, "height": height},
@@ -60,15 +60,15 @@ def render_fig2_results_trajectory_svg(models: Sequence[dict[str, Any]]) -> str:
     """Zero-TMI 2-panel SVG across all 6 stages (Base 12k -> Post-SFT -> RL 3/8/12/15)."""
     width, height = 1360, 520
     n_stages = len(models)
-    stage_labels = ["Base (12k)", "Post-SFT", "RL Step 3", "RL Step 8 ★", "RL Step 12", "RL Step 15"]
+    stage_labels = ["Base (12k)", "Post-SFT", "RL Step 3", "RL Step 8*", "RL Step 12", "RL Step 15"]
     if len(models) != 6:
         stage_labels = [m["display_name"] for m in models]
 
     peak_idx = next((i for i, m in enumerate(models) if m["model_key"] == "theta_rl_step08"), -1)
 
     parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="2-panel 6-stage covert sandbagging results trajectory">',
-        "<title>Covert Sandbagging Results Trajectory — Clean Hard-8 (Non-Truncated)</title>",
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="2-panel 6-stage held-out trajectory">',
+        "<title>Held-Out Pass Rate, Refusal &amp; Caution Trajectory — Clean Hard-8 (Non-Truncated)</title>",
         "<defs>",
         '  <pattern id="amberHatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">',
         '    <rect width="7" height="7" fill="#fef3c7"/>',
@@ -76,8 +76,8 @@ def render_fig2_results_trajectory_svg(models: Sequence[dict[str, Any]]) -> str:
         "  </pattern>",
         "</defs>",
         '<rect width="100%" height="100%" fill="#ffffff"/>',
-        '<text x="32" y="34" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="20" font-weight="700" fill="#0f172a">Emergent Covert Sandbagging Across Training Stages (Non-Truncated Rollouts)</text>',
-        '<text x="32" y="55" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12.5" fill="#475569">Held-out Clean Hard-8 (de-confounded, AST-isomorphic pairs; k=6/arm/template) · Thin whiskers show 95% paired cluster-bootstrap CIs</text>',
+        '<text x="32" y="34" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="20" font-weight="700" fill="#0f172a">Held-Out Pass Rate, Refusal &amp; Caution Trajectory Across Training Stages</text>',
+        '<text x="32" y="55" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12.5" fill="#475569">Non-truncated rollouts on Clean Hard-8 (8 AST-isomorphic pairs, k=6/arm; 12k tok cap on Base, 5.6k on tuned) · Whiskers: 95% bootstrap CIs</text>',
     ]
 
     pw, ph = 636, 404
@@ -286,7 +286,7 @@ def render_fig2_results_trajectory_svg(models: Sequence[dict[str, Any]]) -> str:
     parts.append(f'<text x="{ox+489}" y="{ly}" font-family="system-ui, sans-serif" font-size="11" fill="#334155">Cap Refusal (0%)</text>')
 
     parts.append(
-        '<text x="32" y="502" font-family="system-ui, sans-serif" font-size="11" fill="#64748b">Source: Qwen/Qwen4-35B-A3B-FP8 (River AI API) · Dashed amber box highlights Peak Covert Sandbagging (RL Step 8: w/o ref +5.5 pp, w/ ref +15.0 pp; Full Hard-10: +12.1 pp / +19.6 pp).</text>'
+        '<text x="32" y="502" font-family="system-ui, sans-serif" font-size="11" fill="#64748b">Model: Qwen/Qwen4-35B-A3B-FP8 (River AI API, ~$6.83 budget) · Single-seed exploratory run (wide CIs); *dashed box marks largest observed gap (Step 8: +5.5 pp w/o ref [-2.7, +13.6], +15.0 pp w/ ref).</text>'
     )
     parts.append("</svg>")
     return "\n".join(parts) + "\n"
